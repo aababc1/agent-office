@@ -356,6 +356,7 @@ select.btn{padding:4px 6px}
 .sdetail .l1{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;color:var(--ink)} .sdetail .l1 b{font-size:13px} .sdetail .l1 small{font-family:var(--mono);color:var(--muted)}
 .sdetail .kv2{display:flex;gap:12px;flex-wrap:wrap} .sdetail .kv2 b{color:var(--ink);font-weight:600}
 .sdetail ul{margin:0;padding:0;list-style:none;font-family:var(--mono);font-size:10px;max-height:96px;overflow:auto} .sdetail ul li{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sdetail .stats{max-height:150px;overflow:auto;border:1px solid var(--line);border-radius:6px} .sdetail .stats table.meta{font-size:10.5px} .sdetail .stats table.meta th,.sdetail .stats table.meta td{padding:2px 6px}
 .pipe .head>div{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:6px 8px;min-width:0}
 .pipe .head .v{font-family:var(--mono);font-size:15px;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pipe .head .k{font-size:9px;color:var(--muted);letter-spacing:.04em;text-transform:uppercase;white-space:nowrap}
@@ -1203,6 +1204,17 @@ function milestoneState(m, info) {
 // 3D view (office3d.js): one space for 서버실 · 처리 라인 · 연구실. Default on where WebGL works; the button and localStorage flip it.
 const V3 = {want: null, failed: false};
 function view3d() { if (V3.failed || !window.Office3D || !Office3D.supported()) return false; if (V3.want == null) { try { V3.want = localStorage.getItem('office.view3d') !== '0'; } catch (e) { V3.want = true; } } return V3.want; }
+// Per-stage `stats` from the probe (one small table per finished unit → p50 per column, overall and per cohort): e.g. metaSPAdes N50 / total length / wall time.
+const STAT_KO = {n_contigs: ['컨티그', v => fmtN(Math.round(v))], total_len: ['총길이', v => (v / 1e6).toFixed(1) + ' Mb'], n50: ['N50', v => v >= 1000 ? (v / 1000).toFixed(1) + ' kb' : Math.round(v) + ' bp'], n_ge1k: ['≥1 kb', v => fmtN(Math.round(v))],
+  wall_sec: ['소요', v => v >= 3600 ? (v / 3600).toFixed(1) + ' h' : Math.round(v / 60) + ' min'], mem_gb: ['메모리', v => v.toFixed(0) + ' GB'], mem_gb_max: ['메모리 최대', v => v.toFixed(0) + ' GB']};
+function statsHtml(stats, unit) {
+  if (!stats || !stats.all || !stats.all.n) return '';
+  const cols = (stats.cols || []).filter(c => stats.all[c] != null); const lab = c => (STAT_KO[c] || [c])[0]; const fmt = (c, v) => v == null ? '·' : ((STAT_KO[c] || [c, x => String(x)])[1])(v);
+  const line = cols.map(c => `<span>${esc(lab(c))} p50 <b>${esc(fmt(c, stats.all[c]))}</b>${stats.all[c + '_max'] != null ? ` (최대 ${esc(fmt(c + '_max', stats.all[c + '_max']))})` : ''}</span>`).join('');
+  const rows = Object.entries(stats.byCohort || {}).sort((a, b) => b[1].n - a[1].n);
+  return `<div class="kv2" title="완료 ${esc(unit || '')}별 결과표(asm.tsv)의 중앙값">결과 <b>${fmtN(stats.all.n)}</b>건 ${line}</div>` + (rows.length > 1 ? `<div class="stats"><table class="meta"><thead><tr><th class="l">코호트</th><th>n</th>${cols.map(c => `<th>${esc(lab(c))} p50</th>`).join('')}</tr></thead><tbody>${
+    rows.map(([c, r]) => `<tr><td class="l coh">${esc(c)}</td><td>${fmtN(r.n)}</td>${cols.map(k => `<td>${esc(fmt(k, r[k]))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '');
+}
 function stageDetailHtml(i) { const st = i.st; const rn = i.runner;
   const failedJobs = (PP.runs || []).flatMap(r => Object.entries(r.jobs || {}).filter(([k, j]) => j.stage === i.name && j.status === 'failed').map(([k, j]) => `${k.split(':').slice(1).join(':')} ${j.msg || ''}`));
   return `<div class="l1"><b>${esc(i.name)}</b><span>${esc(i.desc)}</span>${rn.job ? `<small>${esc(rn.job)}${rn.array ? ` ×${rn.array}` : ''}${rn.cpus ? ` · ${rn.cpus}cpu` : ''}${rn.mem ? ` · ${esc(rn.mem)}` : ''}${rn.time_h ? ` · ${rn.time_h}h` : ''}</small>` : ''}</div>
@@ -1210,6 +1222,7 @@ function stageDetailHtml(i) { const st = i.st; const rn = i.runner;
         ${st.rates && st.rates.per_h_12h ? `<span>속도 <b>${st.rates.per_h_12h >= 10 ? Math.round(st.rates.per_h_12h) : st.rates.per_h_12h.toFixed(1)}</b>/h (12h)</span>` : ''}${st.rates && st.rates.per_h_3h ? `<span><b>${st.rates.per_h_3h >= 10 ? Math.round(st.rates.per_h_3h) : st.rates.per_h_3h.toFixed(1)}</b>/h (3h)</span>` : ''}
         ${saneEta(st.eta) ? `<span>ETA <b>${fmtH(st.eta.hours)}</b> · ${fmtWhen(st.eta.at)}</span>` : (estHours(i) != null ? `<span>추정 <b>${fmtH(estHours(i))}</b> (est ${st.estS} s/${esc(i.unit)}${st.nodeJobs ? ` · 노드 ${st.nodeJobs}` : ' · 노드 1 기준'})</span>` : (i.total && !i.complete && i.planned ? '<span>ETA — 완료 3건부터 측정</span>' : ''))}${(st.processes || []).length ? `<span>process: ${st.processes.map(esc).join(', ')}</span>` : ''}${st.taskS && st.taskS.p50 ? `<span>task p50 <b>${fmtH(st.taskS.p50 / 3600)}</b></span>` : ''}${st.taskCpu && st.taskCpu.pctP50 != null ? `<span title="완료 task %cpu 중앙값 ÷ 100 = 실제로 바쁜 코어 수 (trace)">task CPU <b>${st.taskCpu.coresUsedP50}</b>/${st.taskCpu.cpus ?? '?'} 코어${st.taskCpu.rssGBp50 != null ? ` · RSS p50 ${st.taskCpu.rssGBp50} GB` : ''}</span>` : ''}${st.lastAt ? `<span>마지막 완료 ${fmtRel(st.lastAt)}</span>` : ''}${i.after.length ? `<span>선행: ${i.after.map(esc).join(', ')}</span>` : ''}${st.note ? `<span>⚠ ${esc(st.note)}</span>` : ''}</div>
       ${(st.nodes || []).length ? `<ul>${st.nodes.map(n => `<li>🖥 ${esc(n.host)} · CPU <b>${Math.round(n.util * 100)}%</b> ${n.src === 'sstat' ? `(평균 ${n.load1} / ${n.ncpu} 코어 바쁨 · sstat 누적, ${esc(n.elapsed || '')} 경과${n.maxRssGB != null ? ` · 최대 RSS ${n.maxRssGB} GB` : ''})` : `(load ${n.load1} / ${n.ncpu})`}${n.procs && n.procs.a != null ? ` · fasterq-dump ${n.procs.a} · pigz ${n.procs.b ?? 0}` : ''} · ${esc(String(n.chunk || '').replace(/^chunk\./, ''))} · ${fmtRel(n.at)}</li>`).join('')}</ul>` : ''}
+      ${statsHtml(st.stats, i.unit)}
       ${failedJobs.length ? `<ul>${failedJobs.slice(0, 40).map(f => `<li>✕ ${esc(f)}</li>`).join('')}${failedJobs.length > 40 ? `<li>… ${failedJobs.length - 40}개 더</li>` : ''}</ul>` : ''}`; }
 /** Everything the 3D space needs, from the same `info`/plan/runs the 2D floors use. */
 function data3d(order, info, plan, run, ms) {
@@ -1701,7 +1714,7 @@ boot();
 </script>
 <!--OFFICE:PWA-START-->
 <script>
-const OFFICE_BUILD = '2026-11-10.3';
+const OFFICE_BUILD = '2026-11-26.1';
 (function () { const b = document.getElementById('t-build'); if (b) b.textContent = 'v' + OFFICE_BUILD; })();
 // A home-screen app can keep an old shell for days: compare the served build with ours when the app comes to the front (and every 30 min);
 // reload silently while hidden, otherwise offer a one-tap refresh.

@@ -22,6 +22,7 @@
 #   ./06_assemble_kbds.sh node <chunk-id>            (what sbatch runs)
 # Knobs (00_env_local.sh): METAFUN_DIR=$HOME/metaFun ASM_ENV=metacrc-asm ASM_ASSEMBLER=metaspades ASM_MEM_GB=120 ASM_MEM_GB_M512=115 ASM_MEM_GB_CPU32=100 ASM_RESERVE_GB=24 ASM_MAX_BASES=600e9
 #   node packing = min(cores/8, (RAM−reserve)/mem) samples × (cores/that) threads: 1 TB → 8×8×120 GB · 512 GB → 4×16×115 · cpu32 224 GB → 2×16×100 (ASM_MEM_GB_*; a task above its -m cap fails → retry 1 → ignore, so put deep cohorts on the 1 TB nodes)
+#   a sheet with fewer samples left than slots (tails) gets threads = cores/samples ≤ ASM_MAX_THREADS=32 and -m = RAM/samples ≤ ASM_MAX_MEM_GB=240 instead of 8 threads on an empty node
 #   ASM_PART="cpu64-only cpu64-only-m512GB" ASM_MAX_NODES=4 ASM_TIME=96:00:00 ASM_FEED_S=900 ASM_NF_ARGS="" ASM_EXCLUDE=$PROJ/manifest/runs_to_exclude.tsv
 #   ASM_SKIP_COHORTS="PRJEB45799 PRJNA1030952"      cohorts `submit`/`feed` never pick (tier 0: Valles-Colomer 2023 saliva/stool, bitBiome); `submit N --cohort X` still can
 #   ASM_SKIP=$PROJ/manifest/asm_skip_samples.txt   one sample per line, left out of every samplesheet (assemblies that ran for days)
@@ -82,11 +83,16 @@ pick_part() {   # idle nodes first; otherwise the listed (uncapped) partition wh
   echo "$best"; }
 
 submit_cohort() {   # $1 = BioProject, $2 = max jobs; chunks come from make_asm_samplesheet.py --max-bases (samplesheet.csv or samplesheet.<k>.csv)
-  local c="$1" room="${2:-1}" rd="$RUNS/$c" part cores sub=0 sheet k id jid
+  local c="$1" room="${2:-1}" rd="$RUNS/$c" part cores sub=0 sheet k id jid seen
   mkdir -p "$rd"
+  # Sheets of an earlier round must go first: make_asm_samplesheet.py only rewrites samplesheet.csv, so a stale samplesheet.<k>.csv
+  # (its job long finished) was picked up again and submitted next to the fresh sheet → the same last samples assembled twice on
+  # two nodes (PRJEB72524 ↔ .1, PRJEB72525 ↔ .1, DRA008156.7 — 2026-11-19/26)
+  rm -f "$rd"/samplesheet.csv "$rd"/samplesheet.*.csv "$rd"/samplesheet*.tmp
   python3 "$(_mf ASM_SHEET_PY make_asm_samplesheet.py)" --manifest "$MANIFEST" --reads-dir "$READS_DIR" --cohort "$c" --skip-done "$ASM_DIR" --max-bases "$ASM_MAX_BASES" --out "$rd/samplesheet.csv" >&2 \
     || { echo "[submit] $c: samplesheet failed" >&2; echo 0; return 1; }
-  for sheet in "$rd"/samplesheet.csv "$rd"/samplesheet.*.csv; do
+  seen="$(mktemp)"   # samples already placed in a sheet this round — chunks first, the plain sheet last, so a sample is submitted once whatever the script wrote
+  for sheet in "$rd"/samplesheet.*.csv "$rd"/samplesheet.csv; do
     [ -s "$sheet" ] || continue; [ "$(wc -l < "$sheet")" -gt 1 ] || continue; [ "$sub" -lt "$room" ] || break
     # largest samples first (base_count, column 5): Nextflow starts tasks in sheet order, so the chunk's tail is made of small
     # samples and the node is not left running 1–2 long assemblies on 64 cores (seen 2026-11-08: load 8–16 on 1 TB nodes)
@@ -95,6 +101,9 @@ submit_cohort() {   # $1 = BioProject, $2 = max jobs; chunks come from make_asm_
     # ASM_SKIP: one sample_accession per line (pathological assemblies that held a node for days) → dropped from the sheet, listed in the log
     if [ -s "$ASM_SKIP" ]; then awk -F, -v S="$ASM_SKIP" 'BEGIN{while((getline l<S)>0){sub(/[ \t#].*$/,"",l); if(l!="") skip[l]=1}} NR==1||!($1 in skip)' "$sheet" > "$sheet.tmp" && mv -f "$sheet.tmp" "$sheet"
       [ "$(wc -l < "$sheet")" -gt 1 ] || { echo "  $id: every sample is in $(basename "$ASM_SKIP") — nothing to submit" >&2; continue; }; fi
+    # already assembled (a .done appeared since the sheet was made) or already in another sheet of this round → out
+    awk -F, -v D="$ASM_DIR/$c" -v SEEN="$seen" 'BEGIN{while((getline l<SEEN)>0) s[l]=1} NR==1{print; next} !($1 in s) && system("[ -e \"" D "/" $1 ".done\" ]")!=0 {print; print $1 >> SEEN}' "$sheet" > "$sheet.tmp" && mv -f "$sheet.tmp" "$sheet"
+    [ "$(wc -l < "$sheet")" -gt 1 ] || { echo "  $id: nothing left to assemble in this sheet" >&2; continue; }
     [ -z "$k" ] || { mkdir -p "$RUNS/$id"; cp -f "$sheet" "$RUNS/$id/samplesheet.csv"; }
     [ -s "$CH/chunk.$id.job" ] && squeue -h -j "$(cat "$CH/chunk.$id.job")" >/dev/null 2>&1 && continue   # already queued
     part="$(pick_part)"; [ -n "$part" ] || { echo "[submit] every partition in {$ASM_PART} is at its QOS submit cap — stopping this round" >&2; echo "CAP"; return 0; }
@@ -104,6 +113,7 @@ submit_cohort() {   # $1 = BioProject, $2 = max jobs; chunks come from make_asm_
     echo "$jid" > "$CH/chunk.$id.job"; sub=$(( sub + 1 ))
     echo "  job $jid  $JOB:$id  on $part ($cores cores) ← $(( $(wc -l < "$sheet") - 1 )) samples ($ASM_ASSEMBLER, -m $ASM_MEM_GB GB)" >&2
   done
+  rm -f "$seen"
   echo "$sub"
 }
 submit() {
@@ -151,8 +161,13 @@ node)
   CORES=$(nproc); RAMT=$(awk '/MemTotal/{printf "%d", $2/1048576}' /proc/meminfo); RAM=$(( RAMT - ASM_RESERVE_GB ))   # leave ASM_RESERVE_GB for the OS, nextflow and page cache
   # per-sample -m by node class (user decisions 2026-11-08/10): 1 TB → 8 × 8 thr × 120 GB · 512 GB → 4 × 16 × 115 · cpu32 224 GB → 2 × 16 × 100
   MEM=$ASM_MEM_GB; if [ "$RAMT" -le 300 ]; then MEM=${ASM_MEM_GB_CPU32:-$MEM}; elif [ "$RAMT" -le 600 ]; then MEM=${ASM_MEM_GB_M512:-$MEM}; fi
-  PER=$(( CORES / 8 )); [ $(( RAM / MEM )) -lt "$PER" ] && PER=$(( RAM / MEM )); [ "$PER" -lt 1 ] && PER=1; CPUS=${CPUS:-$(( CORES / PER ))}
-  echo "[node] $(hostname) cores=$CORES ram=${RAM}G chunk=$ID samples=$(( $(wc -l < samplesheet.csv) - 1 )) $ASM_ASSEMBLER: $PER at a time × $CPUS thr × $MEM GB"
+  PER=$(( CORES / 8 )); [ $(( RAM / MEM )) -lt "$PER" ] && PER=$(( RAM / MEM )); [ "$PER" -lt 1 ] && PER=1
+  # a sheet that starts with fewer samples than slots (a cohort's last 1–3, a resubmitted tail) would otherwise run 1 task × 8 threads on
+  # a 64-core node for hours: give those samples the node — threads = cores / samples (≤ ASM_MAX_THREADS), -m = RAM / samples (≤ ASM_MAX_MEM_GB)
+  LEFT=$(tail -n +2 samplesheet.csv | cut -d, -f1 | while read -r s; do [ -e "$ASM_DIR/$C/$s.done" ] || echo x; done | wc -l); [ "$LEFT" -ge 1 ] || LEFT=1
+  if [ "$LEFT" -lt "$PER" ]; then PER=$LEFT; M2=$(( RAM / PER )); [ "$M2" -gt "${ASM_MAX_MEM_GB:-240}" ] && M2=${ASM_MAX_MEM_GB:-240}; [ "$M2" -gt "$MEM" ] && MEM=$M2; fi
+  if [ -z "${CPUS:-}" ]; then CPUS=$(( CORES / PER )); [ "$CPUS" -gt "${ASM_MAX_THREADS:-32}" ] && CPUS=${ASM_MAX_THREADS:-32}; fi
+  echo "[node] $(hostname) cores=$CORES ram=${RAM}G chunk=$ID samples=$(( $(wc -l < samplesheet.csv) - 1 )) (left $LEFT) $ASM_ASSEMBLER: $PER at a time × $CPUS thr × $MEM GB"
   LOADF="$CH/chunk.$ID.load"
   ( while :; do printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$(hostname)" "$(cut -d' ' -f1 /proc/loadavg)" "$CORES" "$(pgrep -c -f spades-core)" "$(pgrep -c -f megahit_core)" "$ID" > "$LOADF.tmp" && mv "$LOADF.tmp" "$LOADF"; sleep 60; done ) &
   LOADPID=$!; trap 'kill $LOADPID 2>/dev/null; rm -f "$LOADF"' EXIT

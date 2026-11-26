@@ -246,6 +246,78 @@ def read_node_loads(pattern: str, now: float, max_age_s: int = 600) -> list[dict
 
 
 # ---------------------------------------------------------------- plan stage markers
+_STATS_CACHE: dict[str, tuple[float, dict[str, float] | None]] = {}   # path → (mtime, numeric row) — thousands of tiny files, re-read only when they change
+
+
+def _read_stat_row(path: str, cols: list[str] | None) -> dict[str, float] | None:
+    """One header + one data row (metaFun's asm_logs/<sample>.asm.tsv: n_contigs, total_len, n50, n_ge1k, wall_sec, mem_gb …) → {col: number}."""
+    try:
+        mt = os.stat(path).st_mtime
+    except OSError:
+        return None
+    hit = _STATS_CACHE.get(path)
+    if hit and hit[0] == mt:
+        return hit[1]
+    row: dict[str, float] | None = None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = [l.rstrip("\n") for l in fh if l.strip()]
+        if len(lines) >= 2:
+            sep = "\t" if "\t" in lines[0] else ","
+            hdr = [h.strip() for h in lines[0].split(sep)]; vals = lines[1].split(sep)
+            want = {c.lower() for c in cols} if cols else None
+            row = {}
+            for h, v in zip(hdr, vals):
+                if want is not None and h.lower() not in want: continue
+                try:
+                    row[h.lower()] = float(v)
+                except ValueError:
+                    continue
+            if not row: row = None
+    except OSError:
+        row = None
+    _STATS_CACHE[path] = (mt, row)
+    return row
+
+
+def unit_stats(spec: dict[str, Any], paths: dict[str, str], unit_group: dict[str, str] | None) -> dict[str, Any] | None:
+    """Plan `stats: {glob, cols?, unit_from?}` on a stage: every file is one finished unit's numbers → p50 (and max for *mem* columns)
+    overall and per cohort. The unit id is the file name up to the first '.', or `unit_from: parent` for <unit>/<file> layouts."""
+    pat = expand_vars(str(spec.get("glob", "")), paths)
+    if not pat: return None
+    cols = [str(c) for c in (spec.get("cols") or [])] or None
+    files = glob.glob(pat)
+    if not files: return None
+    per: dict[str, list[dict[str, float]]] = {}
+    allrows: list[dict[str, float]] = []
+    for f in files:
+        row = _read_stat_row(f, cols)
+        if not row: continue
+        uid = os.path.basename(os.path.dirname(f)) if spec.get("unit_from") == "parent" else os.path.basename(f).split(".", 1)[0]
+        d = os.path.dirname(f)
+        if spec.get("cohort_from") == "grandparent": d = os.path.dirname(d)
+        c = (unit_group or {}).get(uid) or os.path.basename(d)
+        per.setdefault(c, []).append(row); allrows.append(row)
+    if not allrows: return None
+    present = {k for r in allrows for k in r}
+    keys = [c.lower() for c in cols if c.lower() in present] if cols else sorted(present)   # the plan's order, or alphabetical
+    def agg(rows: list[dict[str, float]]) -> dict[str, Any]:
+        out: dict[str, Any] = {"n": len(rows)}
+        for k in keys:
+            v = [r[k] for r in rows if k in r]
+            if not v: continue
+            out[k] = _pct(v, .5)
+            if "mem" in k: out[k + "_max"] = max(v)
+        return out
+    _STATS_CACHE_PRUNE(set(files))
+    return {"cols": keys, "all": agg(allrows), "byCohort": {c: agg(r) for c, r in sorted(per.items())}}
+
+
+def _STATS_CACHE_PRUNE(keep: set[str]) -> None:
+    for p in [p for p in _STATS_CACHE if p not in keep]:
+        _STATS_CACHE.pop(p, None)
+
+
 def _units(path: str) -> list[str]:
     return [l.strip() for l in _read_lines(path) if l.strip() and not l.startswith("#")]
 
@@ -613,6 +685,11 @@ def probe(plan: dict[str, Any], run_id: str | None = None, site_key: str | None 
                 s["nodes"] = read_node_loads(expand_vars(str(loadglob), paths), now)
                 if s["nodes"]:
                     s["cpuUtil"] = round(sum(n["util"] for n in s["nodes"]) / len(s["nodes"]), 3)
+        if st.get("stats"):   # what the finished units look like (one small table per unit, e.g. metaSPAdes N50 / total length / wall time)
+            try:
+                s["stats"] = unit_stats(st["stats"], paths, groups.get(st["unit"]))
+            except Exception as e:  # noqa: BLE001
+                s["stats"] = None; s["note"] = (s.get("note") or "") + f" stats: {e}"
         s["rates"] = rates(done_at, now)
         est = (st.get("est") or {}); s["estS"] = est.get("s_per_unit")
         remaining = (s["total"] - s["done"] - len(s.get("failed") or {})) if s.get("total") is not None else None

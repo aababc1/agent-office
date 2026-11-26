@@ -480,3 +480,23 @@ def test_probe_node_states_join_other_users_jobs(tmp_path, monkeypatch):
     assert n["cpu64-only-008"]["util"] == 0.961 and n["cpu64-only-008"]["freeMemGB"] == 87.9
     assert n["cpu32-only-004"]["ours"] is True and n["cpu32-only-004"]["job"] == "asm_PRJA.1" and n["cpu32-only-004"]["util"] == 0.944
     assert n["cpu32-only-001"]["state"] == "idle" and "user" not in n["cpu32-only-001"]
+
+
+def test_probe_stage_stats_from_per_unit_tables(tmp_path, monkeypatch):
+    """stats: one small TSV per finished unit (metaFun asm_logs/<sample>.asm.tsv) → p50 per column, overall and per cohort; files are cached by mtime."""
+    from office_extract.probe import probe, _STATS_CACHE
+    monkeypatch.setenv("PATH", str(tmp_path)); d = tmp_path
+    hdr = "sample\tn_contigs\ttotal_len\tn50\tn_ge1k\twall_sec\tmem_gb\n"
+    for coh, sm, row in [("PRJA", "S1", "S1\t1000\t50000000\t2100\t400\t3600\t20.5\n"), ("PRJA", "S2", "S2\t3000\t90000000\t3300\t900\t7200\t41.0\n"), ("PRJB", "S3", "S3\t100\t1000000\t900\t50\t600\t8.0\n")]:
+        p = d / "asm" / coh / "asm_logs"; p.mkdir(parents=True, exist_ok=True); (p / f"{sm}.asm.tsv").write_text(hdr + row)
+        (d / "asm" / coh / f"{sm}.done").write_text("")
+    (d / "samples.txt").write_text("S1\nS2\nS3\nS4\n")
+    plan = {"project": "t", "where": "kbds", "sites": {"kbds": {"name": "K"}}, "paths": {"PROJ": str(d)},
+            "stages": [{"name": "assemble", "unit": "sample", "units": {"file": "$PROJ/samples.txt"}, "done": {"kind": "file", "path": "$PROJ/asm/{cohort}/{sample}.done"},
+                        "stats": {"glob": "$PROJ/asm/*/asm_logs/*.asm.tsv", "cols": ["n50", "total_len", "wall_sec", "mem_gb"], "cohort_from": "grandparent"}}]}
+    s = probe(plan, "kbds", "kbds")["stages"]["assemble"]["stats"]
+    assert s["cols"] == ["n50", "total_len", "wall_sec", "mem_gb"] and s["all"]["n"] == 3   # plan order
+    assert s["all"]["n50"] == 2100 and s["all"]["mem_gb_max"] == 41.0 and s["all"]["wall_sec"] == 3600
+    assert s["byCohort"]["PRJA"] == {"n": 2, "mem_gb": 41.0, "mem_gb_max": 41.0, "n50": 3300.0, "total_len": 90000000.0, "wall_sec": 7200.0}   # _pct = upper nearest rank
+    assert s["byCohort"]["PRJB"]["n"] == 1 and s["byCohort"]["PRJB"]["n50"] == 900
+    assert len(_STATS_CACHE) == 3 and all(v[1] for v in _STATS_CACHE.values())

@@ -149,6 +149,14 @@ tmux new -s asm -d 'cd ~/office && ./06_assemble_kbds.sh feed 2>&1 | tee -a ~/me
 손잡이: `METAFUN_DIR` · `ASM_ENV`(metacrc-asm) · `ASM_ASSEMBLER`(metaspades|megahit) · `ASM_MEM_GB`(120) · `ASM_MAX_BASES`(600e9/청크) · `ASM_PART`(cpu64-only cpu64-only-m512GB) · `ASM_MAX_NODES`(4) · `ASM_TIME`(96:00:00) · `ASM_NF_ARGS` · `ASM_EXCLUDE`.
 예산: metaSPAdes(보정 ON) 문헌치 샘플당 3–8 h·40–100 GB(10 Gb 기준) → 제외 반영 24.3 Tb에서도 수천 노드시간. 작은 코호트부터 돌리면서 `status`의 실측으로 외삽하고 범위를 정한다.
 
+**피드가 배운 것 (2026-11-26)**
+- `make_asm_samplesheet.py`는 `samplesheet.csv`만 다시 쓴다. 이전 라운드의 `samplesheet.<k>.csv`가 run 디렉터리에 남아 있다가 다시 제출돼 **같은 꼬리 샘플이 두 노드에서 동시에 조립**됐다(PRJEB72524 ↔ .1, PRJEB72525 ↔ .1, DRA008156.7). 지금은 라운드마다 시트를 지우고 새로 만들며, `.done`이 생긴 샘플과 같은 라운드의 다른 시트에 이미 든 샘플은 시트에서 뺀다(청크 먼저, 통짜 시트 마지막).
+- 코호트의 마지막 1–3 샘플(또는 재제출된 꼬리)은 64코어 노드에서 8스레드 task 하나로 몇 시간을 혼자 쓴다. 노드 잡이 시작할 때 남은 샘플 수가 슬롯 수보다 적으면 스레드 = 코어/샘플(≤ `ASM_MAX_THREADS` 32), `-m` = RAM/샘플(≤ `ASM_MAX_MEM_GB` 240)로 올린다. 청크 **도중**에 생기는 꼬리는 Nextflow task cpus가 고정이라 어쩔 수 없다(큰 샘플 먼저 순서로 줄일 뿐).
+- 살아 있는 잡이 있는 코호트는 새 청크를 받지 않는다(같은 샘플 이중 제출 방지). 1,970샘플 Louca처럼 청크가 많은 코호트는 꼬리 잡 하나가 남은 전부를 막으므로, 보류할 코호트는 `ASM_SKIP_COHORTS`에 넣어 명시하는 편이 낫다.
+
+**조립 결과를 앱에서 보기**: plan.yaml의 assemble 단계 `stats: {glob: "$ASM_DIR/*/asm_logs/*.asm.tsv", cols: [n_contigs, total_len, n50, n_ge1k, wall_sec, mem_gb], cohort_from: grandparent}` —
+프로브가 완료 샘플마다 1행짜리 asm.tsv를 읽어(mtime 캐시) 열별 중앙값(메모리는 최대값도)을 전체·코호트별로 올리고, 공정 카드의 단계 상세에 "결과 n건 · N50 p50 · 총길이 p50 · 소요 p50 …"과 코호트 표로 나온다. 다른 단계도 같은 모양의 표가 있으면 `stats:`만 달면 된다.
+
 ## 7. SINGLE 런 2,061개 — 제외 (2026-10-22 결정)
 
 `runs_paired.txt`(8,420, PAIRED만)가 모든 런 단위 단계의 목록이다. `runs_single_excluded.txt`에 빠진 2,061개를 남겨 둔다. 런북의 03_dump 이후 sbatch 스크립트도 `RUNLIST`를 `runs_paired.txt`로 바꿔야 한다(00_env.sh 한 줄).
