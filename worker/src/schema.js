@@ -17,6 +17,9 @@ const STEPS = [
   `CREATE TABLE IF NOT EXISTS push_prefs (login TEXT NOT NULL, project TEXT NOT NULL, kinds_json TEXT NOT NULL, updated_at TEXT, PRIMARY KEY (login, project))`,
   `CREATE TABLE IF NOT EXISTS notify_state (project TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY (project, key))`,
   `CREATE TABLE IF NOT EXISTS notify_log (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, kind TEXT, title TEXT, body TEXT, sent INTEGER, at TEXT)`,
+  // one-time (2026-12): people who already had 노드 비었음 on get the new 사용 가능 노드 reminder too; the marker keeps a later untick
+  `UPDATE push_prefs SET kinds_json = REPLACE(kinds_json, '"node_free"', '"node_free","avail_nodes"') WHERE kinds_json LIKE '%"node_free"%' AND kinds_json NOT LIKE '%"avail_nodes"%' AND NOT EXISTS (SELECT 1 FROM settings WHERE key='mig:avail_nodes')`,
+  `INSERT OR IGNORE INTO settings(key, value) VALUES('mig:avail_nodes', '1')`,
 ];
 let done = null;
 export function ensureSchema(env) {
