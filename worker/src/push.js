@@ -4,12 +4,12 @@
 // (RFC 8291 aes128gcm) with WebCrypto, and sent straight to the browser vendors' push endpoints.
 import { b64url, b64urlDecode, b64urlText, json, nowIso } from "./util.js";
 
-export const KINDS = ["cohort_done", "stage_done", "job_failed", "probe_lost", "milestone_late", "node_free", "idle_nodes", "discussion", "docs"];
+export const KINDS = ["cohort_done", "stage_done", "job_failed", "probe_lost", "milestone_late", "node_free", "idle_nodes", "avail_nodes", "discussion", "docs"];
 /** Pipeline alarms (failures, nodes, probe, milestones) are the owner's business; a participant (Read on the data repo) gets the team kinds only. */
-export const OPS_KINDS = ["cohort_done", "stage_done", "job_failed", "probe_lost", "milestone_late", "node_free", "idle_nodes"];
+export const OPS_KINDS = ["cohort_done", "stage_done", "job_failed", "probe_lost", "milestone_late", "node_free", "idle_nodes", "avail_nodes"];
 export const TEAM_KINDS = ["discussion", "docs"];
 export const kindsForRole = role => (role === "admin" || role === "write") ? KINDS : TEAM_KINDS;
-export const KIND_KO = { cohort_done: "코호트 완료", stage_done: "단계 완료", job_failed: "실패 발생", probe_lost: "프로브 끊김", milestone_late: "마일스톤 지연", node_free: "노드 비었음", idle_nodes: "노드 놀고 있음", discussion: "회의 새 글", docs: "새 자료" };
+export const KIND_KO = { cohort_done: "코호트 완료", stage_done: "단계 완료", job_failed: "실패 발생", probe_lost: "프로브 끊김", milestone_late: "마일스톤 지연", node_free: "노드 비었음", idle_nodes: "노드 놀고 있음", avail_nodes: "사용 가능 노드 (20분마다)", discussion: "회의 새 글", docs: "새 자료" };
 const enc = new TextEncoder();
 
 // ---- VAPID keys (once, into D1 settings) ----------------------------------------------------------------
@@ -92,9 +92,11 @@ export async function getPrefs(env, login) {
 }
 async function sha256b64(s) { return b64url(await crypto.subtle.digest("SHA-256", enc.encode(s))); }
 
+/** Kinds that pace themselves (a reminder every N minutes): kept out of the burst guard, both ways. */
+const PACED_KINDS = ["avail_nodes"];
 /** Push one event of a floor to everyone who turned that kind on for that floor (except `skipLogin`, e.g. the author). */
 export async function notify(env, project, kind, title, body, { url, skipLogin, tag } = {}) {
-  const recent = (await env.DB.prepare("SELECT COUNT(*) AS n FROM notify_log WHERE project=? AND sent>0 AND at>?").bind(project, new Date(Date.now() - 10 * 60e3).toISOString()).first()).n;
+  const recent = PACED_KINDS.includes(kind) ? 0 : (await env.DB.prepare(`SELECT COUNT(*) AS n FROM notify_log WHERE project=? AND sent>0 AND at>? AND kind NOT IN (${PACED_KINDS.map(() => "?").join(",")})`).bind(project, new Date(Date.now() - 10 * 60e3).toISOString(), ...PACED_KINDS).first()).n;
   if (recent >= 8) {   // burst guard: a catch-up (many cohorts finishing in one probe) must not ring the phone 20 times
     await env.DB.prepare("INSERT INTO notify_log(project, kind, title, body, sent, at) VALUES(?,?,?,?,0,?)").bind(project, kind, title, `(muted: ${recent} in 10 min) ${body}`, nowIso()).run();
     return 0;
@@ -192,6 +194,27 @@ async function detectNodeEvents(env, project, state, mem, site) {
       await notify(env, project, "idle_nodes", `${project} · 노드 놀고 있음 — 우리 잡 0`, `비어 있는 노드 ${idleMine}대, 30분 넘게 우리 잡이 없습니다 — 제출할 것이 남았는지 확인${site ? ` · ${site}` : ""}`, { tag: `${project}:idle` });
     }
   } else if (mem["nodes:idleSince"] || mem["nodes:idleNotified"] === "1") { await remember(env, project, "nodes:idleSince", ""); await remember(env, project, "nodes:idleNotified", 0); }
+  await detectAvailNodes(env, project, state, mem, site);
+}
+
+/** avail_nodes: while our CPU partitions (the plan's site.partitions) have at least one idle node, say how many — at once
+ *  when they appear, then every 20 min for as long as any stay idle. Nothing at 0; dropping to 0 re-arms the immediate alert.
+ *  Kept per site, and a report without sinfo (a non-Slurm site, sinfo failed) changes nothing. */
+const AVAIL_EVERY_MS = 20 * 60e3, AVAIL_SLACK_MS = 60e3;   // probes come every ~2 min: allow one minute early so the cadence stays ~20, not ~22
+async function detectAvailNodes(env, project, state, mem, site) {
+  const sinfo = state.cluster && state.cluster.sinfo; if (!sinfo || !sinfo.partitions) return;
+  const mine = Object.entries(sinfo.partitions).filter(([, p]) => p.mine && !p.gpu);
+  if (!mine.length) return;
+  const jobs = (state.cluster.squeue && state.cluster.squeue.jobs) || [];
+  const n = mine.reduce((a, [, p]) => a + Number(p.idle || 0), 0);
+  const k = `avail:${site || "-"}:lastAt`; const last = mem[k] ? Date.parse(mem[k]) : NaN;
+  if (n < 1) { if (mem[k]) await remember(env, project, k, ""); return; }
+  if (Number.isFinite(last) && Date.now() - last < AVAIL_EVERY_MS - AVAIL_SLACK_MS) return;
+  await remember(env, project, k, nowIso());
+  const pend = jobs.filter(j => j.state === "PENDING").length;
+  const parts = mine.map(([pn, p]) => `${pn} ${Number(p.idle || 0)}/${p.total ?? "?"}`).join(" · ");
+  await notify(env, project, "avail_nodes", `${project} · 🟢 사용 가능 노드 ${n}개${site ? ` (${site})` : ""}`,
+    `${parts} · ${pend ? `우리 대기 잡 ${pend}개` : "우리 대기 잡 없음"} · 20분마다 다시 알림, 0개면 멈춤`, { tag: `${project}:avail` });
 }
 
 /** Cron: probes silent for 2h+ (plan alerts heartbeat_lost_2h) → one notice; cleared by detectPipelineEvents when it returns. */
